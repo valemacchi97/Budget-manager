@@ -1,299 +1,257 @@
-import csv
+from __future__ import annotations
+
 import hashlib
-import hmac
-import io
 import os
-import secrets
 import sqlite3
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from datetime import date
+from pathlib import Path
 from typing import Any
 
-CENT = Decimal("0.01")
+DEFAULT_DB_PATH = Path(os.environ.get("BUDGET_DB_PATH", "budget_manager.db"))
+
+CATEGORIES: list[tuple[str, str]] = [
+    ("Stipendio", "⚡"),
+    ("Spesa", "🛒"),
+    ("Casa", "🏠"),
+    ("Auto", "🚗"),
+    ("Svago", "✨"),
+    ("Cibo fuori", "🍕"),
+    ("Salute", "💊"),
+    ("Extra", "🐾"),
+]
 
 
-def to_decimal(value: Any, field_name: str = "importo") -> Decimal:
-    try:
-        dec = Decimal(str(value).strip().replace(",", "."))
-    except (InvalidOperation, ValueError, AttributeError) as exc:
-        raise ValueError(f"{field_name.capitalize()} non valido.") from exc
-    if not dec.is_finite():
-        raise ValueError(f"{field_name.capitalize()} non valido.")
-    return dec.quantize(CENT, rounding=ROUND_HALF_UP)
+def _connect(db_path: Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    return conn
+
+
+def init_db(db_path: Path = DEFAULT_DB_PATH) -> None:
+    with _connect(db_path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS transactions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                tx_type TEXT NOT NULL CHECK (tx_type IN ('income', 'expense')),
+                amount REAL NOT NULL CHECK (amount > 0),
+                category TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                tx_date TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS budgets (
+                user_id INTEGER NOT NULL,
+                month_key TEXT NOT NULL,
+                category TEXT NOT NULL,
+                limit_amount REAL NOT NULL CHECK (limit_amount >= 0),
+                PRIMARY KEY (user_id, month_key, category),
+                FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+            );
+            """
+        )
 
 
 def _hash_password(password: str, salt_hex: str | None = None) -> str:
-    salt = bytes.fromhex(salt_hex) if salt_hex else secrets.token_bytes(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000)
+    salt = bytes.fromhex(salt_hex) if salt_hex else os.urandom(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 120_000)
     return f"{salt.hex()}${digest.hex()}"
 
 
 def _verify_password(password: str, stored: str) -> bool:
     try:
-        salt_hex, digest_hex = stored.split("$", 1)
-        expected = bytes.fromhex(digest_hex)
-        actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), 200_000)
-        return hmac.compare_digest(actual, expected)
-    except Exception:
+        salt_hex, expected_hex = stored.split("$", 1)
+    except ValueError:
         return False
+    computed = _hash_password(password, salt_hex).split("$", 1)[1]
+    return hashlib.compare_digest(computed, expected_hex)
 
 
-class BudgetStore:
-    def __init__(self, db_path: str):
-        os.makedirs(os.path.dirname(db_path), exist_ok=True)
-        self.db_path = db_path
-        self._init_db()
+def register_user(username: str, password: str, db_path: Path = DEFAULT_DB_PATH) -> tuple[bool, str]:
+    clean_user = (username or "").strip()
+    if len(clean_user) < 3:
+        return False, "Il nome utente deve avere almeno 3 caratteri."
+    if len(password or "") < 4:
+        return False, "La password deve avere almeno 4 caratteri."
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        return conn
+    init_db(db_path)
+    try:
+        with _connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+                (clean_user, _hash_password(password)),
+            )
+        return True, "Account creato! Ora puoi accedere."
+    except sqlite3.IntegrityError:
+        return False, "Questo nome utente è già in uso."
 
-    def _init_db(self) -> None:
-        with self._connect() as conn:
-            conn.executescript(
+
+def authenticate_user(username: str, password: str, db_path: Path = DEFAULT_DB_PATH) -> dict[str, Any] | None:
+    clean_user = (username or "").strip()
+    if not clean_user or not password:
+        return None
+
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT id, username, password_hash FROM users WHERE LOWER(username) = LOWER(?)",
+            (clean_user,),
+        ).fetchone()
+    if not row or not _verify_password(password, row["password_hash"]):
+        return None
+    return {"id": int(row["id"]), "username": str(row["username"])}
+
+
+def add_transaction(
+    user_id: int,
+    tx_type: str,
+    amount: float,
+    category: str,
+    note: str = "",
+    tx_date: str | None = None,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> tuple[bool, str]:
+    if tx_type not in ("income", "expense"):
+        return False, "Tipo movimento non valido."
+    if amount <= 0:
+        return False, "Inserisci un importo maggiore di zero."
+
+    clean_date = tx_date or date.today().isoformat()
+    clean_note = (note or "").strip()[:120]
+    clean_cat = (category or "Extra").strip()
+
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO transactions (user_id, tx_type, amount, category, note, tx_date)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (user_id, tx_type, float(amount), clean_cat, clean_note, clean_date),
+        )
+    return True, "Movimento salvato."
+
+
+def delete_transaction(user_id: int, tx_id: int, db_path: Path = DEFAULT_DB_PATH) -> None:
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        conn.execute(
+            "DELETE FROM transactions WHERE id = ? AND user_id = ?",
+            (int(tx_id), int(user_id)),
+        )
+
+
+def list_transactions(
+    user_id: int,
+    month_key: str | None = None,
+    tx_type: str | None = None,
+    category: str | None = None,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> list[dict[str, Any]]:
+    init_db(db_path)
+    sql = """
+        SELECT id, tx_type, amount, category, note, tx_date
+        FROM transactions
+        WHERE user_id = ?
+    """
+    params: list[Any] = [int(user_id)]
+
+    if month_key:
+        sql += " AND substr(tx_date, 1, 7) = ?"
+        params.append(month_key)
+    if tx_type in ("income", "expense"):
+        sql += " AND tx_type = ?"
+        params.append(tx_type)
+    if category and category != "Tutte":
+        sql += " AND category = ?"
+        params.append(category)
+
+    sql += " ORDER BY tx_date DESC, id DESC"
+
+    with _connect(db_path) as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_month_summary(user_id: int, month_key: str, db_path: Path = DEFAULT_DB_PATH) -> dict[str, float]:
+    rows = list_transactions(user_id=user_id, month_key=month_key)
+    income = sum(float(r["amount"]) for r in rows if r["tx_type"] == "income")
+    expense = sum(float(r["amount"]) for r in rows if r["tx_type"] == "expense")
+    return {
+        "income": income,
+        "expense": expense,
+        "balance": income - expense,
+    }
+
+
+def upsert_budget(
+    user_id: int,
+    month_key: str,
+    category: str,
+    limit_amount: float,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> None:
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        if limit_amount <= 0:
+            conn.execute(
+                "DELETE FROM budgets WHERE user_id = ? AND month_key = ? AND category = ?",
+                (user_id, month_key, category),
+            )
+        else:
+            conn.execute(
                 """
-                CREATE TABLE IF NOT EXISTS users (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
-                    password_hash TEXT NOT NULL,
-                    total_budget_cents INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-                );
-
-                CREATE TABLE IF NOT EXISTS categories (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id INTEGER NOT NULL,
-                    name TEXT NOT NULL COLLATE NOCASE,
-                    budget_cents INTEGER NOT NULL DEFAULT 0,
-                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-                    UNIQUE (user_id, name)
-                );
-
-                CREATE TABLE IF NOT EXISTS expenses (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id INTEGER NOT NULL,
-                    category_id INTEGER NOT NULL,
-                    amount_cents INTEGER NOT NULL,
-                    note TEXT NOT NULL DEFAULT '',
-                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-                    FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE CASCADE
-                );
-                """
-            )
-
-    def register_user(self, username: str, password: str) -> int:
-        clean_user = username.strip()
-        if len(clean_user) < 3 or len(clean_user) > 32:
-            raise ValueError("Il nome utente deve avere tra 3 e 32 caratteri.")
-        if len(password) < 6:
-            raise ValueError("La password deve avere almeno 6 caratteri.")
-
-        pw_hash = _hash_password(password)
-        try:
-            with self._connect() as conn:
-                cur = conn.execute(
-                    "INSERT INTO users (username, password_hash, total_budget_cents) VALUES (?, ?, 0)",
-                    (clean_user, pw_hash),
-                )
-                return int(cur.lastrowid)
-        except sqlite3.IntegrityError as exc:
-            raise ValueError("Nome utente già in uso.") from exc
-
-    def authenticate(self, username: str, password: str) -> dict[str, Any]:
-        clean_user = username.strip()
-        if not clean_user or not password:
-            raise ValueError("Inserisci nome utente e password.")
-
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT id, username, password_hash FROM users WHERE username = ?",
-                (clean_user,),
-            ).fetchone()
-
-        if row is None or not _verify_password(password, row["password_hash"]):
-            raise ValueError("Credenziali non valide.")
-
-        return {"id": int(row["id"]), "username": row["username"]}
-
-    def set_total_budget(self, user_id: int, amount: Any) -> None:
-        dec = to_decimal(amount, "budget totale")
-        if dec < Decimal("0.00"):
-            raise ValueError("Il budget totale non può essere negativo.")
-        cents = int(dec * 100)
-
-        with self._connect() as conn:
-            allocated = conn.execute(
-                "SELECT COALESCE(SUM(budget_cents), 0) AS s FROM categories WHERE user_id = ?",
-                (user_id,),
-            ).fetchone()["s"]
-            if cents < allocated:
-                raise ValueError(
-                    f"Budget totale troppo basso: hai già assegnato {allocated / 100:.2f} € alle voci."
-                )
-            conn.execute(
-                "UPDATE users SET total_budget_cents = ? WHERE id = ?",
-                (cents, user_id),
-            )
-
-    def upsert_category(self, user_id: int, name: str, budget_amount: Any) -> None:
-        clean_name = " ".join(name.strip().split())
-        if not clean_name or len(clean_name) > 40:
-            raise ValueError("Nome categoria non valido (1-40 caratteri).")
-        dec = to_decimal(budget_amount, "budget voce")
-        if dec < Decimal("0.00"):
-            raise ValueError("Il budget della voce non può essere negativo.")
-        new_cents = int(dec * 100)
-
-        with self._connect() as conn:
-            user_row = conn.execute(
-                "SELECT total_budget_cents FROM users WHERE id = ?",
-                (user_id,),
-            ).fetchone()
-            if user_row is None:
-                raise ValueError("Utente non trovato.")
-            total_cents = int(user_row["total_budget_cents"])
-
-            existing = conn.execute(
-                "SELECT id, budget_cents FROM categories WHERE user_id = ? AND name = ?",
-                (user_id, clean_name),
-            ).fetchone()
-            old_cents = int(existing["budget_cents"]) if existing else 0
-
-            other_allocated = conn.execute(
-                "SELECT COALESCE(SUM(budget_cents), 0) AS s FROM categories WHERE user_id = ? AND id != ?",
-                (user_id, int(existing["id"]) if existing else -1),
-            ).fetchone()["s"]
-
-            if other_allocated + new_cents > total_cents:
-                disponibile = (total_cents - other_allocated) / 100
-                raise ValueError(
-                    f"Superi il budget totale. Disponibile per '{clean_name}': {disponibile:.2f} €."
-                )
-
-            if existing:
-                conn.execute(
-                    "UPDATE categories SET budget_cents = ? WHERE id = ?",
-                    (new_cents, int(existing["id"])),
-                )
-            else:
-                conn.execute(
-                    "INSERT INTO categories (user_id, name, budget_cents) VALUES (?, ?, ?)",
-                    (user_id, clean_name, new_cents),
-                )
-
-    def add_expense(self, user_id: int, category_name: str, amount: Any, note: str = "") -> None:
-        dec = to_decimal(amount, "spesa")
-        if dec <= Decimal("0.00"):
-            raise ValueError("La spesa deve essere maggiore di zero.")
-        cents = int(dec * 100)
-        clean_note = note.strip()[:120]
-
-        with self._connect() as conn:
-            cat = conn.execute(
-                "SELECT id FROM categories WHERE user_id = ? AND name = ?",
-                (user_id, category_name),
-            ).fetchone()
-            if cat is None:
-                raise ValueError("Categoria non trovata.")
-
-            conn.execute(
-                "INSERT INTO expenses (user_id, category_id, amount_cents, note) VALUES (?, ?, ?, ?)",
-                (user_id, int(cat["id"]), cents, clean_note),
-            )
-
-    def delete_expense(self, user_id: int, expense_id: int) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                "DELETE FROM expenses WHERE id = ? AND user_id = ?",
-                (expense_id, user_id),
-            )
-
-    def delete_category(self, user_id: int, category_id: int) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                "DELETE FROM categories WHERE id = ? AND user_id = ?",
-                (category_id, user_id),
-            )
-
-    def get_summary(self, user_id: int) -> dict[str, Any]:
-        with self._connect() as conn:
-            user_row = conn.execute(
-                "SELECT total_budget_cents FROM users WHERE id = ?",
-                (user_id,),
-            ).fetchone()
-            total_budget = (int(user_row["total_budget_cents"]) if user_row else 0) / 100.0
-
-            rows = conn.execute(
-                """
-                SELECT
-                    c.id,
-                    c.name,
-                    c.budget_cents / 100.0 AS previsto,
-                    COALESCE(SUM(e.amount_cents), 0) / 100.0 AS speso
-                FROM categories c
-                LEFT JOIN expenses e ON e.category_id = c.id AND e.user_id = c.user_id
-                WHERE c.user_id = ?
-                GROUP BY c.id, c.name, c.budget_cents
-                ORDER BY c.name ASC
+                INSERT INTO budgets (user_id, month_key, category, limit_amount)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id, month_key, category)
+                DO UPDATE SET limit_amount = excluded.limit_amount
                 """,
-                (user_id,),
-            ).fetchall()
+                (user_id, month_key, category, float(limit_amount)),
+            )
 
-            categories = []
-            tot_previsto = 0.0
-            tot_speso = 0.0
-            for r in rows:
-                prev = float(r["previsto"])
-                speso = float(r["speso"])
-                residuo = round(prev - speso, 2)
-                tot_previsto += prev
-                tot_speso += speso
-                categories.append(
-                    {
-                        "id": int(r["id"]),
-                        "Voce": r["name"],
-                        "Previsto": round(prev, 2),
-                        "Speso": round(speso, 2),
-                        "Residuo": residuo,
-                    }
-                )
 
-            expenses = [
-                {
-                    "id": int(e["id"]),
-                    "Data": e["created_at"],
-                    "Voce": e["category_name"],
-                    "Importo": round(int(e["amount_cents"]) / 100.0, 2),
-                    "Nota": e["note"],
-                }
-                for e in conn.execute(
-                    """
-                    SELECT e.id, e.created_at, e.amount_cents, e.note, c.name AS category_name
-                    FROM expenses e
-                    JOIN categories c ON c.id = e.category_id
-                    WHERE e.user_id = ?
-                    ORDER BY e.id DESC
-                    """,
-                    (user_id,),
-                ).fetchall()
-            ]
+def get_budgets_status(user_id: int, month_key: str, db_path: Path = DEFAULT_DB_PATH) -> list[dict[str, Any]]:
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        budgets = conn.execute(
+            "SELECT category, limit_amount FROM budgets WHERE user_id = ? AND month_key = ? ORDER BY category",
+            (user_id, month_key),
+        ).fetchall()
+        spent_rows = conn.execute(
+            """
+            SELECT category, COALESCE(SUM(amount), 0) AS spent
+            FROM transactions
+            WHERE user_id = ? AND tx_type = 'expense' AND substr(tx_date, 1, 7) = ?
+            GROUP BY category
+            """,
+            (user_id, month_key),
+        ).fetchall()
 
-        return {
-            "total_budget": round(total_budget, 2),
-            "tot_previsto": round(tot_previsto, 2),
-            "tot_speso": round(tot_speso, 2),
-            "residuo_globale": round(total_budget - tot_speso, 2),
-            "categories": categories,
-            "expenses": expenses,
-        }
-
-    def export_csv(self, user_id: int) -> str:
-        summary = self.get_summary(user_id)
-        buf = io.StringIO()
-        writer = csv.writer(buf)
-        writer.writerow(["Data", "Voce", "Importo", "Nota"])
-        for row in summary["expenses"]:
-            writer.writerow([row["Data"], row["Voce"], f"{row['Importo']:.2f}", row["Nota"]])
-        return buf.getvalue()
+    spent_map = {str(r["category"]): float(r["spent"]) for r in spent_rows}
+    result: list[dict[str, Any]] = []
+    for b in budgets:
+        cat = str(b["category"])
+        limit_val = float(b["limit_amount"])
+        spent_val = spent_map.get(cat, 0.0)
+        ratio = (spent_val / limit_val) if limit_val > 0 else 0.0
+        result.append(
+            {
+                "category": cat,
+                "limit": limit_val,
+                "spent": spent_val,
+                "remaining": limit_val - spent_val,
+                "ratio": ratio,
+            }
+        )
+    return result
