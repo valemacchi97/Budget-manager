@@ -1,242 +1,257 @@
+from __future__ import annotations
+
+import hashlib
 import os
-import streamlit as st
-from budget_core import BudgetStore
+import sqlite3
+from datetime import date
+from pathlib import Path
+from typing import Any
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "data", "budget.db")
+DEFAULT_DB_PATH = Path(os.environ.get("BUDGET_DB_PATH", "budget_manager.db"))
 
-st.set_page_config(
-    page_title="Budget Manager",
-    page_icon="⚡",
-    layout="wide",
-)
-
-st.markdown(
-    """
-    <style>
-        @import url('https://fonts.googleapis.com/css2?family=Syne:wght@700;800&family=Plus+Jakarta+Sans:wght@500;700;800&display=swap');
-
-        #MainMenu, footer {visibility: hidden;}
-
-        .stApp, [data-testid="stAppViewContainer"] {
-            background:
-                radial-gradient(circle at 12% 18%, #FF2E93 0%, transparent 38%),
-                radial-gradient(circle at 88% 15%, #00F5D4 0%, transparent 40%),
-                radial-gradient(circle at 75% 88%, #FEE440 0%, transparent 38%),
-                radial-gradient(circle at 22% 85%, #7B2CBF 0%, transparent 42%),
-                linear-gradient(135deg, #120826 0%, #1E1035 55%, #0B132B 100%) !important;
-            color: #FFFFFF !important;
-            font-family: 'Plus Jakarta Sans', sans-serif !important;
-        }
-
-        .hero-wrap {
-            text-align: center;
-            margin-top: 1.2rem;
-            margin-bottom: 1.4rem;
-        }
-
-        .hero-badge {
-            display: inline-block;
-            background: #FEE440 !important;
-            color: #120826 !important;
-            font-weight: 800 !important;
-            font-size: 0.78rem !important;
-            letter-spacing: 0.08em;
-            padding: 0.35rem 0.95rem;
-            border-radius: 999px;
-            border: 2px solid #120826;
-            box-shadow: 4px 4px 0px #FF2E93;
-            margin-bottom: 0.75rem;
-        }
-
-        .hero-title {
-            font-family: 'Syne', sans-serif !important;
-            font-size: 3.1rem !important;
-            font-weight: 800 !important;
-            line-height: 1.05 !important;
-            margin: 0 !important;
-            color: #FFFFFF !important;
-            text-shadow: 0 0 24px rgba(0, 245, 212, 0.45), 4px 4px 0px #FF2E93;
-        }
-
-        .hero-sub {
-            color: #F3E8FF !important;
-            font-size: 1rem !important;
-            margin-top: 0.6rem !important;
-            font-weight: 500 !important;
-        }
-
-        div[data-testid="stForm"] {
-            background: rgba(18, 8, 38, 0.78) !important;
-            backdrop-filter: blur(16px) !important;
-            -webkit-backdrop-filter: blur(16px) !important;
-            border: 2px solid rgba(255, 255, 255, 0.22) !important;
-            border-radius: 26px !important;
-            padding: 2rem !important;
-            box-shadow: 10px 10px 0px #7B2CBF, 0 20px 45px rgba(0, 0, 0, 0.55) !important;
-        }
-
-        div[data-baseweb="tab-list"] {
-            gap: 0.5rem;
-            justify-content: center;
-            margin-bottom: 1rem;
-        }
-
-        button[data-baseweb="tab"] {
-            color: #E9D5FF !important;
-            font-weight: 800 !important;
-            border-radius: 999px !important;
-        }
-
-        button[data-baseweb="tab"][aria-selected="true"] {
-            background: #00F5D4 !important;
-            color: #120826 !important;
-        }
-
-        .stTextInput label, .stTextInput label p {
-            color: #FFFFFF !important;
-            font-weight: 700 !important;
-        }
-
-        .stTextInput input {
-            background: rgba(255, 255, 255, 0.1) !important;
-            color: #FFFFFF !important;
-            border: 2px solid rgba(0, 245, 212, 0.45) !important;
-            border-radius: 14px !important;
-            padding: 0.65rem 0.9rem !important;
-        }
-
-        .stTextInput input:focus {
-            border-color: #FEE440 !important;
-            box-shadow: 0 0 0 3px rgba(254, 228, 64, 0.3) !important;
-        }
-
-        .stButton > button,
-        div[data-testid="stFormSubmitButton"] > button {
-            width: 100% !important;
-            border-radius: 16px !important;
-            padding: 0.8rem 1.2rem !important;
-            font-weight: 800 !important;
-            font-size: 1rem !important;
-            border: 2px solid #120826 !important;
-            background: linear-gradient(90deg, #FF2E93 0%, #FEE440 50%, #00F5D4 100%) !important;
-            color: #120826 !important;
-            box-shadow: 5px 5px 0px #120826 !important;
-            transition: transform 0.15s ease !important;
-        }
-
-        .stButton > button:hover,
-        div[data-testid="stFormSubmitButton"] > button:hover {
-            transform: translate(-2px, -2px) !important;
-            box-shadow: 7px 7px 0px #00F5D4 !important;
-        }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
+CATEGORIES: list[tuple[str, str]] = [
+    ("Stipendio", "⚡"),
+    ("Spesa", "🛒"),
+    ("Casa", "🏠"),
+    ("Auto", "🚗"),
+    ("Svago", "✨"),
+    ("Cibo fuori", "🍕"),
+    ("Salute", "💊"),
+    ("Extra", "🐾"),
+]
 
 
-@st.cache_resource
-def get_store() -> BudgetStore:
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    return BudgetStore(DB_PATH)
+def _connect(db_path: Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    return conn
 
 
-store = get_store()
-
-if "user" not in st.session_state:
-    st.session_state.user = None
-
-
-def _register_user(username: str, password: str) -> None:
-    for method_name in ("register", "create_user", "register_user", "add_user"):
-        fn = getattr(store, method_name, None)
-        if callable(fn):
-            fn(username, password)
-            return
-    raise AttributeError(
-        "Nessun metodo di registrazione trovato in BudgetStore (attesi: register / create_user)."
-    )
-
-
-def render_auth_screen() -> None:
-    _, col_centro, _ = st.columns([1, 1.35, 1])
-
-    with col_centro:
-        st.markdown(
+def init_db(db_path: Path = DEFAULT_DB_PATH) -> None:
+    with _connect(db_path) as conn:
+        conn.executescript(
             """
-            <div class="hero-wrap">
-                <span class="hero-badge">⚡ BROKE NO MORE</span>
-                <h1 class="hero-title">Budget Manager</h1>
-                <p class="hero-sub">Tieni d'occhio i tuoi soldi senza impazzire.</p>
-            </div>
-            """,
-            unsafe_allow_html=True,
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS transactions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                tx_type TEXT NOT NULL CHECK (tx_type IN ('income', 'expense')),
+                amount REAL NOT NULL CHECK (amount > 0),
+                category TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                tx_date TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS budgets (
+                user_id INTEGER NOT NULL,
+                month_key TEXT NOT NULL,
+                category TEXT NOT NULL,
+                limit_amount REAL NOT NULL CHECK (limit_amount >= 0),
+                PRIMARY KEY (user_id, month_key, category),
+                FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+            );
+            """
         )
 
-        tab_login, tab_reg = st.tabs(["Accedi", "Registrati"])
 
-        with tab_login:
-            with st.form("login_form", clear_on_submit=False):
-                username = st.text_input("Nome utente")
-                password = st.text_input("Password", type="password")
-                submitted = st.form_submit_button("Entra", type="primary")
-                if submitted:
-                    try:
-                        user = store.authenticate(username.strip(), password)
-                        st.session_state.user = user
-                        st.rerun()
-                    except ValueError as exc:
-                        st.error(str(exc))
-
-        with tab_reg:
-            with st.form("register_form", clear_on_submit=True):
-                reg_username = st.text_input("Scegli un nome utente")
-                reg_password = st.text_input("Scegli una password", type="password")
-                reg_password_2 = st.text_input("Ripeti password", type="password")
-                reg_submitted = st.form_submit_button("Crea account")
-                if reg_submitted:
-                    if not reg_username.strip() or not reg_password:
-                        st.error("Inserisci nome utente e password.")
-                    elif reg_password != reg_password_2:
-                        st.error("Le due password non coincidono.")
-                    else:
-                        try:
-                            _register_user(reg_username.strip(), reg_password)
-                            st.success("Account creato! Ora vai su Accedi.")
-                        except (ValueError, AttributeError) as exc:
-                            st.error(str(exc))
+def _hash_password(password: str, salt_hex: str | None = None) -> str:
+    salt = bytes.fromhex(salt_hex) if salt_hex else os.urandom(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 120_000)
+    return f"{salt.hex()}${digest.hex()}"
 
 
-def render_dashboard() -> None:
-    user = st.session_state.user
-    nome = user.get("username") if isinstance(user, dict) else getattr(user, "username", str(user))
+def _verify_password(password: str, stored: str) -> bool:
+    try:
+        salt_hex, expected_hex = stored.split("$", 1)
+    except ValueError:
+        return False
+    computed = _hash_password(password, salt_hex).split("$", 1)[1]
+    return hashlib.compare_digest(computed, expected_hex)
 
-    col_top_l, col_top_r = st.columns([4, 1])
-    with col_top_l:
-        st.markdown(
-            f"""
-            <div class="hero-wrap" style="text-align:left; margin-top:0.5rem;">
-                <span class="hero-badge">⚡ DASHBOARD</span>
-                <h1 class="hero-title" style="font-size:2.2rem;">Ciao, {nome}</h1>
-            </div>
+
+def register_user(username: str, password: str, db_path: Path = DEFAULT_DB_PATH) -> tuple[bool, str]:
+    clean_user = (username or "").strip()
+    if len(clean_user) < 3:
+        return False, "Il nome utente deve avere almeno 3 caratteri."
+    if len(password or "") < 4:
+        return False, "La password deve avere almeno 4 caratteri."
+
+    init_db(db_path)
+    try:
+        with _connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+                (clean_user, _hash_password(password)),
+            )
+        return True, "Account creato! Ora puoi accedere."
+    except sqlite3.IntegrityError:
+        return False, "Questo nome utente è già in uso."
+
+
+def authenticate_user(username: str, password: str, db_path: Path = DEFAULT_DB_PATH) -> dict[str, Any] | None:
+    clean_user = (username or "").strip()
+    if not clean_user or not password:
+        return None
+
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT id, username, password_hash FROM users WHERE LOWER(username) = LOWER(?)",
+            (clean_user,),
+        ).fetchone()
+    if not row or not _verify_password(password, row["password_hash"]):
+        return None
+    return {"id": int(row["id"]), "username": str(row["username"])}
+
+
+def add_transaction(
+    user_id: int,
+    tx_type: str,
+    amount: float,
+    category: str,
+    note: str = "",
+    tx_date: str | None = None,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> tuple[bool, str]:
+    if tx_type not in ("income", "expense"):
+        return False, "Tipo movimento non valido."
+    if amount <= 0:
+        return False, "Inserisci un importo maggiore di zero."
+
+    clean_date = tx_date or date.today().isoformat()
+    clean_note = (note or "").strip()[:120]
+    clean_cat = (category or "Extra").strip()
+
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO transactions (user_id, tx_type, amount, category, note, tx_date)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            unsafe_allow_html=True,
+            (user_id, tx_type, float(amount), clean_cat, clean_note, clean_date),
         )
-    with col_top_r:
-        if st.button("Esci"):
-            st.session_state.user = None
-            st.rerun()
-
-    st.info("Login riuscito. Qui puoi collegare budget, voci e spese di BudgetStore.")
+    return True, "Movimento salvato."
 
 
-def main() -> None:
-    if st.session_state.user is None:
-        render_auth_screen()
-    else:
-        render_dashboard()
+def delete_transaction(user_id: int, tx_id: int, db_path: Path = DEFAULT_DB_PATH) -> None:
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        conn.execute(
+            "DELETE FROM transactions WHERE id = ? AND user_id = ?",
+            (int(tx_id), int(user_id)),
+        )
 
 
-if __name__ == "__main__":
-    main()
+def list_transactions(
+    user_id: int,
+    month_key: str | None = None,
+    tx_type: str | None = None,
+    category: str | None = None,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> list[dict[str, Any]]:
+    init_db(db_path)
+    sql = """
+        SELECT id, tx_type, amount, category, note, tx_date
+        FROM transactions
+        WHERE user_id = ?
+    """
+    params: list[Any] = [int(user_id)]
+
+    if month_key:
+        sql += " AND substr(tx_date, 1, 7) = ?"
+        params.append(month_key)
+    if tx_type in ("income", "expense"):
+        sql += " AND tx_type = ?"
+        params.append(tx_type)
+    if category and category != "Tutte":
+        sql += " AND category = ?"
+        params.append(category)
+
+    sql += " ORDER BY tx_date DESC, id DESC"
+
+    with _connect(db_path) as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_month_summary(user_id: int, month_key: str, db_path: Path = DEFAULT_DB_PATH) -> dict[str, float]:
+    rows = list_transactions(user_id=user_id, month_key=month_key)
+    income = sum(float(r["amount"]) for r in rows if r["tx_type"] == "income")
+    expense = sum(float(r["amount"]) for r in rows if r["tx_type"] == "expense")
+    return {
+        "income": income,
+        "expense": expense,
+        "balance": income - expense,
+    }
+
+
+def upsert_budget(
+    user_id: int,
+    month_key: str,
+    category: str,
+    limit_amount: float,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> None:
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        if limit_amount <= 0:
+            conn.execute(
+                "DELETE FROM budgets WHERE user_id = ? AND month_key = ? AND category = ?",
+                (user_id, month_key, category),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO budgets (user_id, month_key, category, limit_amount)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id, month_key, category)
+                DO UPDATE SET limit_amount = excluded.limit_amount
+                """,
+                (user_id, month_key, category, float(limit_amount)),
+            )
+
+
+def get_budgets_status(user_id: int, month_key: str, db_path: Path = DEFAULT_DB_PATH) -> list[dict[str, Any]]:
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        budgets = conn.execute(
+            "SELECT category, limit_amount FROM budgets WHERE user_id = ? AND month_key = ? ORDER BY category",
+            (user_id, month_key),
+        ).fetchall()
+        spent_rows = conn.execute(
+            """
+            SELECT category, COALESCE(SUM(amount), 0) AS spent
+            FROM transactions
+            WHERE user_id = ? AND tx_type = 'expense' AND substr(tx_date, 1, 7) = ?
+            GROUP BY category
+            """,
+            (user_id, month_key),
+        ).fetchall()
+
+    spent_map = {str(r["category"]): float(r["spent"]) for r in spent_rows}
+    result: list[dict[str, Any]] = []
+    for b in budgets:
+        cat = str(b["category"])
+        limit_val = float(b["limit_amount"])
+        spent_val = spent_map.get(cat, 0.0)
+        ratio = (spent_val / limit_val) if limit_val > 0 else 0.0
+        result.append(
+            {
+                "category": cat,
+                "limit": limit_val,
+                "spent": spent_val,
+                "remaining": limit_val - spent_val,
+                "ratio": ratio,
+            }
+        )
+    return result
