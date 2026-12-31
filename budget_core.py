@@ -65,19 +65,29 @@ def init_db(db_path: Path = DEFAULT_DB_PATH) -> None:
 
 
 def _hash_password(password: str, salt_hex: str | None = None) -> str:
-    salt = bytes.fromhex(salt_hex) if salt_hex else os.urandom(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 120_000)
+    if salt_hex:
+        salt = bytes.fromhex(salt_hex)
+    else:
+        salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000)
     return f"{salt.hex()}${digest.hex()}"
 
 
-def _verify_password(password: str, stored: str) -> bool:
-    try:
-        salt_hex, expected_hex = stored.split("$", 1)
-    except ValueError:
+def _verify_password(password: str, stored: str | None) -> bool:
+    if not stored or "$" not in stored:
         return False
-    computed = _hash_password(password, salt_hex).split("$", 1)[1]
-    return hmac.compare_digest(computed, expected_hex)
+    try:
+        salt_hex, digest_hex = stored.split("$", 1)
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(digest_hex)
+    except (ValueError, TypeError):
+        return False
 
+    hashed = _hash_password(password, salt.hex())
+    if "$" not in hashed:
+        return False
+    _, actual_hex = hashed.split("$", 1)
+    return hmac.compare_digest(actual_hex, digest_hex)
 
 def register_user(username: str, password: str, db_path: Path = DEFAULT_DB_PATH) -> tuple[bool, str]:
     clean_user = (username or "").strip()
