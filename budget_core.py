@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import os
 import sqlite3
 from datetime import date
@@ -75,7 +76,7 @@ def _verify_password(password: str, stored: str) -> bool:
     except ValueError:
         return False
     computed = _hash_password(password, salt_hex).split("$", 1)[1]
-    return hashlib.compare_digest(computed, expected_hex)
+    return hmac.compare_digest(computed, expected_hex)
 
 
 def register_user(username: str, password: str, db_path: Path = DEFAULT_DB_PATH) -> tuple[bool, str]:
