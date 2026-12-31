@@ -118,12 +118,18 @@ def inject_styles() -> None:
         }
         .tx-amt-in { color: #5dffb0; font-weight: 800; font-size: 1.05rem; white-space: nowrap; }
         .tx-amt-out { color: #ff79c6; font-weight: 800; font-size: 1.05rem; white-space: nowrap; }
-        .stButton > button {
+        .stButton > button,
+        .stButton > button *,
+        .stFormSubmitButton > button,
+        .stFormSubmitButton > button * {
             border-radius: 999px !important;
             font-weight: 800 !important;
             border: none !important;
             background: linear-gradient(90deg, #ff2e93 0%, #ff9e2c 55%, #ffe14d 100%) !important;
             color: #120826 !important;
+        }
+        .stButton > button,
+        .stFormSubmitButton > button {
             padding: 0.55rem 1.2rem !important;
         }
         </style>
@@ -186,7 +192,6 @@ def render_dashboard(user: dict) -> None:
     today = date.today()
     default_month = today.strftime("%Y-%m")
 
-    # Top bar
     top_l, top_m, top_r = st.columns([3, 1.5, 1])
     with top_l:
         st.markdown(
@@ -209,7 +214,6 @@ def render_dashboard(user: dict) -> None:
     summary = get_month_summary(user_id, month_key)
     balance_cls = "kpi-pos" if summary["balance"] >= 0 else "kpi-neg"
 
-    # KPI Row
     k1, k2, k3 = st.columns(3)
     with k1:
         st.markdown(
@@ -242,7 +246,6 @@ def render_dashboard(user: dict) -> None:
             unsafe_allow_html=True,
         )
 
-    # Form Nuovo Movimento + Budget Mensile
     col_add, col_budget = st.columns([1.25, 1])
 
     with col_add:
@@ -303,7 +306,6 @@ def render_dashboard(user: dict) -> None:
             st.caption("Nessun tetto impostato per questo mese.")
         st.markdown("</div>", unsafe_allow_html=True)
 
-    # Grafico spese per categoria
     txs_month = list_transactions(user_id=user_id, month_key=month_key)
     expenses_only = [t for t in txs_month if t["tx_type"] == "expense"]
     if expenses_only:
@@ -314,7 +316,6 @@ def render_dashboard(user: dict) -> None:
         st.bar_chart(grouped.set_index("Categoria")["amount"], height=240)
         st.markdown("</div>", unsafe_allow_html=True)
 
-    # Storico movimenti con eliminazione
     st.markdown('<div class="glass-card"><div class="pill-badge">🧾 STORICO MOVIMENTI</div>', unsafe_allow_html=True)
     f1, f2 = st.columns(2)
     with f1:
